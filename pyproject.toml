@@ -5,6 +5,9 @@ description = "Black-Scholes, implied volatility and discrete delta-hedging simu
 requires-python = ">=3.10"
 dependencies = ["numpy", "scipy", "pandas", "matplotlib"]
 
+[project.optional-dependencies]
+data = ["yfinance"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
