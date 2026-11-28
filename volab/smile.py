@@ -6,6 +6,8 @@ Pipeline (one expiry at a time):
     3. estimate the forward F from put-call parity near the money
     4. keep only out-of-the-money options (puts below F, calls above F)
     5. invert Black-Scholes with the existing solver -> implied vol per strike
+    6. remove isolated outliers (a point far from the median of its neighbours)
+    7. summarise each expiry at FIXED moneyness (ATM, -10%, +5%) so expiries are comparable
 
 Why the forward? Parity gives F = K + e^{rT} (C - P) directly from market prices, so we
 do not need to guess the dividend yield: we set q so that S e^{(r-q)T} = F.
@@ -34,7 +36,7 @@ def pick_price(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def clean_chain(df: pd.DataFrame, min_price: float = 0.05, max_rel_spread: float = 0.5) -> pd.DataFrame:
+def clean_chain(df: pd.DataFrame, min_price: float = 0.10, max_rel_spread: float = 0.5) -> pd.DataFrame:
     """Keep options with a usable price. Wide quotes (spread > max_rel_spread x mid) are dropped."""
     out = pick_price(df)
     out = out[out["price"] >= min_price]
@@ -60,7 +62,16 @@ def implied_forward(df_exp: pd.DataFrame, r: float, n_strikes: int = 5) -> float
     return float(np.median(forwards))
 
 
-def smile_one_expiry(df_exp: pd.DataFrame, r: float) -> pd.DataFrame:
+def remove_outliers(smile: pd.DataFrame, window: int = 7, max_dev: float = 0.05) -> pd.DataFrame:
+    """Drop points whose vol is more than `max_dev` (5 vol points) away from the rolling median
+    of their neighbours, in strike order. A smooth smile never jumps like that: such a point is
+    a bad quote, not information."""
+    smile = smile.sort_values("strike").reset_index(drop=True)
+    med = smile["iv"].rolling(window, center=True, min_periods=3).median()
+    return smile[(smile["iv"] - med).abs() <= max_dev].reset_index(drop=True)
+
+
+def smile_one_expiry(df_exp: pd.DataFrame, r: float, max_dev: float = 0.05) -> pd.DataFrame:
     """Implied vols of the out-of-the-money options of a single expiry."""
     T = float(df_exp["T"].iloc[0])
     spot = float(df_exp["spot"].iloc[0])
@@ -77,18 +88,59 @@ def smile_one_expiry(df_exp: pd.DataFrame, r: float) -> pd.DataFrame:
     ]
     otm["forward"] = F
     otm["log_moneyness"] = np.log(otm["strike"] / F)
-    return otm.dropna(subset=["iv"]).sort_values("strike").reset_index(drop=True)
+    otm = otm.dropna(subset=["iv"])
+    return remove_outliers(otm, max_dev=max_dev)
 
 
-def build_smile(df: pd.DataFrame, r: float = 0.04, min_price: float = 0.05, max_rel_spread: float = 0.5) -> pd.DataFrame:
-    """Clean a full chain (several expiries) and return the OTM implied-vol smile for each expiry."""
+def build_smile(
+    df: pd.DataFrame, r: float = 0.04, min_price: float = 0.10, max_rel_spread: float = 0.5, max_dev: float = 0.05
+) -> pd.DataFrame:
+    """Clean a full chain (several expiries) and return the OTM implied-vol smile for each expiry.
+
+    min_price=0.10: below ~10 cents one tick of price moves the implied vol by many points,
+    so those options carry no information about volatility.
+    """
     clean = clean_chain(df, min_price=min_price, max_rel_spread=max_rel_spread)
     pieces = []
     for _, df_exp in clean.groupby("expiry"):
         try:
-            pieces.append(smile_one_expiry(df_exp, r))
+            pieces.append(smile_one_expiry(df_exp, r, max_dev=max_dev))
         except ValueError:
             continue  # expiry without a usable call/put pair
     if not pieces:
         raise ValueError("no expiry could be processed: check the data")
     return pd.concat(pieces, ignore_index=True)
+
+
+def smile_metrics(smile: pd.DataFrame, low: float = -0.10, high: float = 0.05) -> pd.DataFrame:
+    """One row per expiry, read at FIXED log-moneyness so that expiries can be compared.
+
+    atm_iv_%        implied vol at log(K/F) = 0 (linear interpolation between neighbouring strikes)
+    iv_low_%        implied vol at `low`  (default -10%: a put 10% below the forward)
+    iv_high_%       implied vol at `high` (default +5%)
+    skew_pts        iv_low - atm_iv, in vol points: the price of downside protection
+    exp_move_%      one-standard-deviation move implied by the ATM vol over the life: atm_iv * sqrt(T)
+    A point outside the range of listed strikes is returned as NaN (no extrapolation).
+    """
+    rows = []
+    for expiry, g in smile.groupby("expiry"):
+        g = g.sort_values("log_moneyness")
+        k, iv = g["log_moneyness"].to_numpy(), g["iv"].to_numpy()
+
+        def at(x):
+            return float(np.interp(x, k, iv)) if k.min() <= x <= k.max() else np.nan
+
+        T = float(g["T"].iloc[0])
+        atm, v_low, v_high = at(0.0), at(low), at(high)
+        rows.append({
+            "expiry": expiry,
+            "days": int(round(T * 365)),
+            "n_options": len(g),
+            "forward": round(float(g["forward"].iloc[0]), 2),
+            "atm_iv_%": round(atm * 100, 1),
+            "iv_low_%": round(v_low * 100, 1),
+            "iv_high_%": round(v_high * 100, 1),
+            "skew_pts": round((v_low - atm) * 100, 1),
+            "exp_move_%": round(atm * np.sqrt(T) * 100, 1),
+        })
+    return pd.DataFrame(rows)

@@ -15,10 +15,9 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import numpy as np
 import pandas as pd
 
-from volab.smile import build_smile
+from volab.smile import build_smile, smile_metrics
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -51,24 +50,14 @@ def main():
     ax.set_title(f"{ticker} implied-vol smile, snapshot {df['snapshot_time'].iloc[0][:16]}")
     ax.legend(title="expiry")
     ax.set_xlim(-0.25, 0.15)
+    ax.set_ylim(15, 80)
     fig.tight_layout()
     out = ROOT / "figures" / f"smile_{ticker}.png"
     out.parent.mkdir(exist_ok=True)
     fig.savefig(out, dpi=150)
 
     print(f"file: {path.name}   spot: {df['spot'].iloc[0]:.2f}   rate: {args.rate:.2%}")
-    rows = []
-    for exp, g in smile.groupby("expiry"):
-        atm = g.iloc[(g["log_moneyness"].abs()).argmin()]
-        down = g[g["log_moneyness"] <= -0.05]
-        up = g[g["log_moneyness"] >= 0.03]
-        rows.append({
-            "expiry": exp, "n_options": len(g), "forward": round(g["forward"].iloc[0], 2),
-            "atm_iv_%": round(atm["iv"] * 100, 1),
-            "put_wing_iv_%": round(down["iv"].mean() * 100, 1) if len(down) else np.nan,
-            "call_wing_iv_%": round(up["iv"].mean() * 100, 1) if len(up) else np.nan,
-        })
-    print(pd.DataFrame(rows).to_string(index=False))
+    print(smile_metrics(smile).to_string(index=False))
     print(f"figure saved to {out}")
 
 
