@@ -180,3 +180,6 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 .DS_Store
+
+# Market data: vendor terms forbid redistribution
+data/
